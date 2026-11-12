@@ -19,6 +19,11 @@ let selected = null;
 let view = 'library';
 let memory = {};
 let storageError = false;
+let reviewIndex = null;
+const scoreRequests = new Set();
+const scoreFailures = new Set();
+const scoreVersion = 1;
+const marksFormat = new Intl.NumberFormat(undefined, {maximumFractionDigits: 2});
 
 const icon = name => `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24">${icons[name] || ''}</svg>`;
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char =>
@@ -63,6 +68,17 @@ function attemptFor(p = selected) {
   return p && memory[p.id];
 }
 
+function completedAttempts(p = selected) {
+  const a = attemptFor(p);
+  if (!a) return [];
+  return a.submittedAt ? [...(a.history || []), a] : (a.history || []);
+}
+
+function viewedAttempt() {
+  const attempts = completedAttempts();
+  return attempts[reviewIndex ?? attempts.length - 1];
+}
+
 function timeText(ms) {
   const seconds = Math.max(0, Math.ceil(ms / 1000));
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
@@ -76,12 +92,12 @@ function top(mode) {
       ${button('calculator', '<span class="calc-label">Calculator</span>', 'outline calc-button', 'calculator', 'aria-label="Calculator"')}
       <div class="timer" role="timer" aria-label="Time remaining">${icon('timer')}<span id="clock"></span></div>
       ${button('submit', 'Submit', 'primary')}
-    </div>` : `<div class="top-meta">${icon('lock-keyhole')} <span>Offline workspace</span></div>`}
+    </div>` : `<div class="top-meta">${icon('book-open')} <span>Practice workspace</span></div>`}
   </div></header>`;
 }
 
 function library() {
-  const submitted = papers.filter(p => attemptFor(p)?.submittedAt).length;
+  const submitted = papers.filter(p => completedAttempts(p).length).length;
   const active = papers.filter(p => attemptFor(p) && !attemptFor(p).submittedAt);
   const next = active[0] || papers.find(p => !attemptFor(p));
   const completed = submitted === papers.length;
@@ -96,7 +112,7 @@ function library() {
         <p>Full-length GATE papers for Computer Science and Engineering.</p>
         <div class="library-progress">
           <div class="progress-copy"><strong>${submitted} of ${papers.length} papers submitted</strong>${active.length ? `<span>${active.length} in progress</span>` : ''}</div>
-          <div class="paper-track" role="img" aria-label="${submitted} papers submitted, ${active.length} in progress, ${papers.length - submitted - active.length} ready">
+          <div class="paper-track" role="img" aria-label="${submitted} papers with submissions, ${active.length} in progress, ${papers.filter(p => !attemptFor(p)).length} ready">
             ${papers.map(p => `<span class="${attemptFor(p)?.submittedAt ? 'done' : attemptFor(p) ? 'active' : ''}"></span>`).join('')}
           </div>
         </div>
@@ -116,10 +132,16 @@ function library() {
       <div class="section-heading"><h2 id="papers-heading">All practice papers</h2><p>${papers.length} papers</p></div>
       <ul class="paper-list">${papers.map(p => {
         const a = attemptFor(p);
+        const results = completedAttempts(p);
+        const lastScore = results.at(-1)?.score;
         const action = a?.submittedAt ? 'Review' : a ? 'Resume' : 'Start';
         return `<li class="paper-row ${a && !a.submittedAt ? 'paper-active' : ''}">
-          <div class="paper-info"><h3>${paperName(p)}</h3><p><span>${p.questions.length} questions</span><span>${p.marks} marks</span>${a ? `<span class="row-state ${a.submittedAt ? 'done' : 'active'}">${a.submittedAt ? 'Submitted' : 'In progress'}</span>` : ''}</p></div>
-          ${button('open', action, 'paper-action', '', `data-id="${p.id}" aria-label="${action} ${paperName(p)}"`)}
+          <div class="paper-info"><h3>${paperName(p)}</h3><p><span>${p.questions.length} questions</span><span>${p.marks} marks</span>${a ? `<span class="row-state ${a.submittedAt ? 'done' : 'active'}">${a.submittedAt ? 'Submitted' : 'In progress'}</span>` : ''}${lastScore?.version === scoreVersion ? `<span>Last score ${marksFormat.format((lastScore.earnedThirds - lastScore.deductedThirds) / 3)}/${p.marks}</span>` : ''}</p></div>
+          <div class="paper-row-actions">
+            ${a?.submittedAt ? button('retake', 'Retake', 'outline', '', `data-id="${p.id}" aria-label="Retake ${paperName(p)}"`) : ''}
+            ${a && !a.submittedAt && results.length ? button('history', 'Results', 'paper-action', '', `data-id="${p.id}" aria-label="Results for ${paperName(p)}"`) : ''}
+            ${button('open', action, 'paper-action', '', `data-id="${p.id}" aria-label="${action} ${paperName(p)}"`)}
+          </div>
         </li>`;
       }).join('')}</ul>
     </section>
@@ -206,18 +228,94 @@ function exam() {
   updateClock();
 }
 
+function scoreKey(p, a) {
+  return `${p.id}:${a.startedAt}`;
+}
+
+function scoreContent(a) {
+  const score = a.score;
+  if (score?.version === scoreVersion) {
+    const total = marksFormat.format((score.earnedThirds - score.deductedThirds) / 3);
+    const earned = marksFormat.format(score.earnedThirds / 3);
+    const deductions = marksFormat.format(score.deductedThirds / 3);
+    return `<div class="score-value"><strong>${total}</strong><span>/ ${score.maxMarks} marks</span></div>
+      <p class="score-breakdown">${earned} earned · ${deductions} deducted${score.creditedMarks ? ` · includes ${score.creditedMarks} awarded by the report` : ''}</p>
+      <p class="score-breakdown">${score.correct} correct · ${score.incorrect} incorrect</p>
+      ${score.ungradedMarks ? `<p class="score-breakdown">${score.ungradedMarks} ${score.ungradedMarks === 1 ? 'mark' : 'marks'} excluded because the report’s key is inconsistent.</p>` : ''}`;
+  }
+  if (location.protocol === 'file:') return '<p>Open the hosted app to estimate a score.</p>';
+  if (scoreFailures.has(scoreKey(selected,a))) {
+    return `<p>The score could not be calculated right now. Your submission is saved.</p>${button('retry-score','Retry score','outline')}`;
+  }
+  return '<p>Calculating your marks…</p>';
+}
+
+async function requestScore(p, a) {
+  const key = scoreKey(p,a);
+  if (location.protocol === 'file:' || a.score?.version === scoreVersion ||
+      scoreRequests.has(key) || scoreFailures.has(key)) return;
+  scoreRequests.add(key);
+  try {
+    const responses = p.questions.map((q, index) => {
+      const value = a.answers[index];
+      if (q.kind === 'nat') return numeric(value) ? Number(value) : null;
+      return Array.isArray(value) && value.length ? value : null;
+    });
+    const response = await fetch('/api/score', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({paper:p.id, responses}),
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) throw new Error('Score request failed');
+    const score = await response.json();
+    const fields = ['earnedThirds','deductedThirds','maxMarks','correct','incorrect','creditedMarks','ungradedMarks'];
+    if (score?.version !== scoreVersion || score.maxMarks !== p.marks ||
+        fields.some(field => !Number.isSafeInteger(score[field]) || score[field] < 0)) {
+      throw new Error('Invalid score result');
+    }
+    const stored = completedAttempts(p).find(attempt => attempt.startedAt === a.startedAt);
+    if (stored) {
+      stored.score = score;
+      save();
+    }
+  } catch {
+    scoreFailures.add(key);
+  } finally {
+    scoreRequests.delete(key);
+    if (view === 'review' && selected?.id === p.id && viewedAttempt()?.startedAt === a.startedAt) {
+      document.querySelector('#score-result').innerHTML = scoreContent(viewedAttempt());
+    } else if (view === 'library' && !modal.open) {
+      library();
+    }
+  }
+}
+
 function review() {
-  const a = attemptFor();
+  const attempts = completedAttempts();
+  const a = viewedAttempt();
+  if (!a) {
+    openPaper(selected.id);
+    return;
+  }
   const total = selected.questions.length;
+  const active = !attemptFor().submittedAt;
+  const currentIndex = reviewIndex ?? attempts.length - 1;
+  const dateFormat = new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'});
   app.innerHTML = top('review') + `<main class="wrap review-shell">
     <div class="heading"><h1>${paperName(selected)}</h1>
     <p>${a.reason === 'time' ? 'The time limit expired and your attempt was submitted.' : 'Your attempt was submitted.'}</p></div>
+    ${attempts.length > 1 ? `<div class="attempt-select"><label for="attempt-history">Attempt</label>
+      <select id="attempt-history">${attempts.map((attempt,index) => `<option value="${index}" ${currentIndex === index ? 'selected' : ''}>Attempt ${index+1} · ${escape(dateFormat.format(attempt.submittedAt))}</option>`).reverse().join('')}</select></div>` : ''}
+    <section class="score-panel" aria-labelledby="score-heading"><h2 id="score-heading">Estimated score</h2>
+      <div id="score-result" aria-live="polite">${scoreContent(a)}</div></section>
     <section class="review-card"><h2>Attempt summary</h2><div class="metrics">
       <div><strong>${answers(a)} / ${total}</strong><span>Answered</span></div>
       <div><strong>${total - answers(a)}</strong><span>Unanswered</span></div>
       <div><strong>${timeText(a.submittedAt - a.startedAt)}</strong><span>Time used</span></div>
     </div></section>
-    <div class="review-actions">${button('home','Back to library','primary','arrow-left')}${button('retake','Start a new attempt','outline','rotate-ccw')}</div>
+    <div class="review-actions">${button('home','Back to library','outline','arrow-left')}
+      ${active ? button('open','Resume test','primary','',`data-id="${selected.id}"`) : button('retake','Retake test','primary','rotate-ccw',`data-id="${selected.id}"`)}</div>
     <section class="review-card"><h2>Your responses</h2><div class="review-list">${selected.questions.map((q,index) => {
       const v = a.answers[index];
       const response = Array.isArray(v) && v.length ? v.map(i => letters[i]).join(', ') : numeric(v) ? escape(v) : 'Unanswered';
@@ -229,6 +327,7 @@ function review() {
   for (const row of app.querySelectorAll('details')) row.addEventListener('toggle', () => {
     if (row.open) renderMath(row);
   });
+  requestScore(selected,a);
 }
 
 function updateClock() {
@@ -250,6 +349,7 @@ function syncTime() {
   if (view === 'exam' && attemptFor()?.submittedAt) {
     if (modal.open) modal.close();
     view = 'review';
+    reviewIndex = null;
     live.textContent = 'Time expired. Your exam was submitted.';
     review();
     return false;
@@ -285,6 +385,7 @@ function switchPaletteSection(section) {
 
 function openPaper(id) {
   selected = papers.find(p => p.id === id);
+  reviewIndex = null;
   const a = attemptFor();
   if (!a) {
     instructions(false);
@@ -300,14 +401,24 @@ function instructions(retake) {
     <ul><li>The timer starts when you begin and keeps running if you leave or refresh.</li>
     <li>You can submit early. At zero, your saved responses are submitted automatically.</li>
     <li>Select an option or enter a number to save your response.</li></ul>
-    ${retake ? '<p>Starting again replaces the previous submission for this paper.</p>' : ''}`,
-    button('close','Cancel') + button('begin','Begin test','primary','play'));
+    ${retake ? '<p>This starts a fresh three-hour attempt. Your earlier submissions stay in your results.</p>' : ''}`,
+    button('close','Cancel') + button('begin',retake ? 'Begin retake' : 'Begin test','primary','play'));
 }
 
 function begin() {
   modal.close();
-  const now = Date.now();
-  memory[selected.id] = {startedAt: now, deadline: now + duration, index: 0, answers: {}, visited: {0: true}, flags: {}};
+  const previous = attemptFor();
+  if (previous && !previous.submittedAt) {
+    openPaper(selected.id);
+    return;
+  }
+  const now = previous ? Math.max(Date.now(), previous.startedAt + 1) : Date.now();
+  const {history = [], ...submitted} = previous || {};
+  memory[selected.id] = {
+    startedAt: now,
+    deadline: now + duration, index: 0, answers: {}, visited: {0: true}, flags: {},
+    history: previous ? [...history, submitted] : history
+  };
   save();
   view = 'exam';
   exam();
@@ -340,6 +451,7 @@ function finish() {
   save();
   modal.close();
   view = 'review';
+  reviewIndex = null;
   review();
   window.scrollTo(0,0);
 }
@@ -436,7 +548,27 @@ document.addEventListener('click', event => {
     case 'open': openPaper(id); break;
     case 'close': modal.close(); break;
     case 'begin': begin(); break;
-    case 'retake': instructions(true); break;
+    case 'retake': {
+      const paper = papers.find(p => p.id === id);
+      if (!paper || !attemptFor(paper)?.submittedAt) break;
+      selected = paper;
+      instructions(true);
+      break;
+    }
+    case 'history':
+      selected = papers.find(p => p.id === id);
+      reviewIndex = null;
+      view = 'review';
+      review();
+      window.scrollTo(0,0);
+      break;
+    case 'retry-score': {
+      const attempt = viewedAttempt();
+      scoreFailures.delete(scoreKey(selected,attempt));
+      document.querySelector('#score-result').innerHTML = scoreContent(attempt);
+      requestScore(selected,attempt);
+      break;
+    }
     case 'submit': submitDialog(); break;
     case 'confirm-submit': finish(); break;
     case 'calculator': calculator(); break;
@@ -477,6 +609,13 @@ document.addEventListener('click', event => {
   }
 });
 
+app.addEventListener('change', event => {
+  if (view !== 'review' || event.target.id !== 'attempt-history') return;
+  reviewIndex = Number(event.target.value);
+  review();
+  document.querySelector('#attempt-history').focus({preventScroll:true});
+});
+
 app.addEventListener('input', event => {
   if (view !== 'exam' || !syncTime()) return;
   const a = attemptFor();
@@ -507,6 +646,10 @@ window.addEventListener('storage', event => {
   } else if (syncTime()) {
     if (view === 'exam') exam();
     if (view === 'library') library();
+    if (view === 'review') {
+      if (!viewedAttempt()) reviewIndex = null;
+      review();
+    }
   }
 });
 })();
